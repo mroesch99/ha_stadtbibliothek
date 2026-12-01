@@ -46,8 +46,10 @@ def no_fees_html() -> str:
 
 
 @respx.mock
-async def test_login_success(checkouts_html: str) -> None:
+async def test_login_success(checkouts_html: str, login_html: str) -> None:
     """Successful login returns the account page (no login form)."""
+    # The login form is fetched first: on Koha >= 24.05 it opens the session.
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=login_html))
     respx.post(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=checkouts_html))
     backend = RemseckBackend()
     try:
@@ -60,6 +62,7 @@ async def test_login_success(checkouts_html: str) -> None:
 @respx.mock
 async def test_login_failure(login_html: str) -> None:
     """Failed login returns the login page again -> AuthenticationError."""
+    respx.get(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=login_html))
     respx.post(f"{BASE_URL}/cgi-bin/koha/opac-user.pl").mock(return_value=httpx.Response(200, html=login_html))
     backend = RemseckBackend()
     try:

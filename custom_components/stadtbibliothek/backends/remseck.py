@@ -40,6 +40,11 @@ class RemseckBackend(LibraryBackend):
     #: a dozen quick requests; a light pause keeps it a polite crawl.
     REQUEST_MIN_INTERVAL = 0.2
 
+    #: With no firewall in front, a 403 here is Koha's own error page -- since
+    #: 24.05 most often a POST its CSRF check refused. That is a bug to see,
+    #: not a rate limit to wait out, so only 429 is classified as one.
+    RATE_LIMIT_STATUSES = (429,)
+
     def __init__(
         self,
         client: httpx.AsyncClient | None = None,
@@ -48,16 +53,22 @@ class RemseckBackend(LibraryBackend):
     ) -> None:
         super().__init__(client, base_url=base_url)
         self._borrowernumber: str | None = None
+        #: Hidden fields of the account page's renew form: borrowernumber and,
+        #: on Koha >= 24.05, the session's csrf_token.
+        self._renew_fields: dict[str, str] = {}
+        #: Loans the OPAC renews by checkout (``issue``, Koha 25.11) rather
+        #: than by item (22.11). Keyed by the id get_loans() reported.
+        self._issue_ids: set[str] = set()
 
     async def login(self, username: str, password: str) -> None:
-        resp = await self._post(
-            f"{self.base_url}/cgi-bin/koha/opac-user.pl",
-            data={
-                "userid": username,
-                "password": password,
-                "koha_login_context": "opac",
-            },
-        )
+        url = f"{self.base_url}/cgi-bin/koha/opac-user.pl"
+        # Koha >= 24.05 refuses a POST without the CSRF token of the session
+        # it belongs to (403), and that session only exists after a GET. The
+        # form then also names its fields differently (login_userid,
+        # login_op=cud-login), so post back whatever form we were served.
+        page = await self._get(url)
+        data = _login_form_data(BeautifulSoup(page.text, "lxml"), username, password)
+        resp = await self._post(url, data=data)
 
         soup = BeautifulSoup(resp.text, "lxml")
         # If the login form is still present, authentication failed
@@ -69,14 +80,16 @@ class RemseckBackend(LibraryBackend):
 
         soup = BeautifulSoup(resp.text, "lxml")
 
-        # Extract borrowernumber from the renewal form for later use
+        # Keep the renewal form's hidden fields (borrowernumber, and the CSRF
+        # token on Koha >= 24.05) for renew_loan().
         renew_form = soup.find("form", id="renewselected")
         if renew_form and isinstance(renew_form, Tag):
-            bn_input = renew_form.find("input", attrs={"name": "borrowernumber"})
-            if bn_input and isinstance(bn_input, Tag):
-                val = bn_input.get("value")
-                if isinstance(val, str):
-                    self._borrowernumber = val
+            self._renew_fields = _hidden_fields(renew_form)
+            if self._renew_fields.get("borrowernumber"):
+                self._borrowernumber = self._renew_fields["borrowernumber"]
+            token = _attr(soup.select_one('meta[name="csrf-token"]'), "content")
+            if token and "csrf_token" not in self._renew_fields:
+                self._renew_fields["csrf_token"] = token
 
         self._require_logged_in(soup)
 
@@ -85,7 +98,9 @@ class RemseckBackend(LibraryBackend):
             # Account page without a checkout table: nothing is borrowed.
             return []
 
-        return [self._parse_loan_row(row) for row in table.select("tbody tr")]
+        rows = table.select("tbody tr")
+        self._issue_ids = {issue for issue in map(_extract_issue_id, rows) if issue}
+        return [self._parse_loan_row(row) for row in rows]
 
     async def get_fees(self) -> list[FeeItem]:
         resp = await self._get(f"{self.base_url}/cgi-bin/koha/opac-account.pl")
@@ -121,20 +136,27 @@ class RemseckBackend(LibraryBackend):
         if not self._borrowernumber:
             return False
 
-        resp = await self._post(
-            f"{self.base_url}/cgi-bin/koha/opac-renew.pl",
-            check=False,
-            data={
-                "item": item_id,
-                "borrowernumber": self._borrowernumber,
-                "from": "opac_user",
-            },
-        )
+        by_issue = item_id in self._issue_ids
+        data = {
+            "borrowernumber": self._borrowernumber,
+            "from": "opac_user",
+            **{name: value for name, value in self._renew_fields.items() if name not in ("item", "issue")},
+            "issue" if by_issue else "item": item_id,
+        }
+        if "csrf_token" in data:
+            # Koha >= 24.05: opac-renew.pl dies unless op is cud-renew.
+            data.setdefault("op", "cud-renew")
+
+        resp = await self._post(f"{self.base_url}/cgi-bin/koha/opac-renew.pl", check=False, data=data)
         if resp.status_code != 200:
             return False
-        # The server redirects to opac-user.pl with renewed=<item> on success
-        url = str(resp.url)
-        return f"renewed={item_id}" in url
+        # The server redirects to opac-user.pl?renewed=<itemnumbers, ':'-joined>.
+        renewed = [part for part in resp.url.params.get("renewed", "").split(":") if part]
+        if by_issue:
+            # Asked by checkout, answered by itemnumber -- which the current
+            # page never shows. One checkout in, one renewal out is success.
+            return len(renewed) == 1
+        return item_id in renewed
 
     async def renew_all(self, days_remaining_threshold: int = 14) -> int:
         loans = await self.get_loans()
@@ -179,8 +201,10 @@ class RemseckBackend(LibraryBackend):
         title = _title_text(title_tag)
 
         author = _cell_text(row, "td.author")
-        itemnumber = _extract_itemnumber(row)
-        item_id = itemnumber or _extract_biblionumber(title_tag)
+        # The id opac-renew.pl takes: the itemnumber up to 22.11, the checkout
+        # (issue_id) on 25.11.
+        renew_id = _extract_itemnumber(row) or _extract_issue_id(row)
+        item_id = renew_id or _extract_biblionumber(title_tag)
         media_type = _cell_text(row, "td.itype")
         call_number = _cell_text(row, "td.call_no")
         library_branch = _cell_text(row, "td.branch")
@@ -198,12 +222,12 @@ class RemseckBackend(LibraryBackend):
         renewals_disabled = _is_renewals_disabled(row)
 
         # Koha renders the renew control (checkbox/link carrying the
-        # itemnumber) only for a loan it would accept a renewal for, and
+        # itemnumber or issue_id) only for a loan it would accept a renewal for, and
         # opac-renew.pl takes nothing else. Without it the row is not
         # renewable *now*, whatever the counters say -- e.g. a "no renewal
         # before" date that has passed since the page was rendered.
         can_be_renewed = (
-            bool(itemnumber)
+            bool(renew_id)
             and times_renewed < max_renewals
             and not renewals_disabled
             and (no_renewal_before is None or date.today() >= no_renewal_before)
@@ -276,6 +300,50 @@ def _extract_itemnumber(row: Tag) -> str:
             if m:
                 return m.group(1)
     return ""
+
+
+def _extract_issue_id(row: Tag) -> str:
+    """Extract the checkout id Koha 25.11 renews by.
+
+    It appears as: <input type="checkbox" name="issue" value="7700001" />
+    or: <a class="submit-form-link" data-issue="7700001" data-op="cud-renew">
+    """
+    checkbox = row.select_one('td.renew input[name="issue"]')
+    value = _attr(checkbox, "value")
+    if value:
+        return value
+    return _attr(row.select_one("td.renew a[data-issue]"), "data-issue") or ""
+
+
+def _hidden_fields(form: Tag) -> dict[str, str]:
+    """The named hidden inputs of a form, as the browser would submit them."""
+    fields: dict[str, str] = {}
+    for tag in form.select('input[type="hidden"][name]'):
+        name = _attr(tag, "name")
+        if name:
+            fields[name] = _attr(tag, "value") or ""
+    return fields
+
+
+def _login_form_data(soup: BeautifulSoup, username: str, password: str) -> dict[str, str]:
+    """Fill in the OPAC login form we were served.
+
+    Koha 22.11 names the fields ``userid``/``password``; 25.11 renamed them
+    ``login_userid``/``login_password`` and added ``login_op=cud-login`` and a
+    ``csrf_token`` tied to the session. Taking the names and hidden fields from
+    the page keeps both working. Without a form (a page we do not recognise)
+    fall back to the names Koha has always accepted.
+    """
+    data = {"koha_login_context": "opac"}
+    form = soup.find("form", id="auth")
+    if not isinstance(form, Tag):
+        return {**data, "userid": username, "password": password}
+    data.update(_hidden_fields(form))
+    user_field = _attr(form.select_one("#userid") or form.select_one('input[name$="userid"]'), "name")
+    password_field = _attr(form.select_one('input[type="password"]'), "name")
+    data[user_field or "userid"] = username
+    data[password_field or "password"] = password
+    return data
 
 
 def _extract_biblionumber(title_tag: Tag | None) -> str:

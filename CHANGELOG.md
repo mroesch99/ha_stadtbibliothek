@@ -1,6 +1,24 @@
 # Changelog
 
 
+## v1.6.1
+
+### Koha 25.11: log in and renew with the session's CSRF token
+
+- Stadtbibliothek Neumarkt moved to Koha 25.11 on 2026-11-30. Since Koha
+  24.05 every POST must carry the CSRF token of the session it belongs to;
+  the bare login POST got Koha's own 403 error page on every poll, and no
+  loans were fetched. The login now GETs the login page first (opening the
+  anonymous session), and posts back that form's hidden fields and field
+  names: 25.11 renamed them to `login_userid`/`login_password` with
+  `login_op=cud-login`. Koha 22.11 (Remseck) keeps its old form unchanged.
+- Renewal on 25.11 posts `op=cud-renew`, the token, and the checkout id
+  (`issue`) the page offers instead of the itemnumber. Loans keyed that way
+  stay renewable; the success check reads the `renewed=` itemnumbers.
+- A 403 from a Koha OPAC is no longer reported as `RateLimitedError`: there
+  is no firewall in front of it, and calling Koha's error page a rate limit
+  pointed the diagnosis the wrong way.
+
 ## v1.4.3
 
 ### Rate limiting: pacing, an identifiable block, per-backend headers

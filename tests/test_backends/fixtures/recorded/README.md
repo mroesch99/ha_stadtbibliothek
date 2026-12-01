@@ -24,6 +24,7 @@ backend against a fixture set that had stopped matching the server.
 | `remseck_checkouts.html` | `GET /cgi-bin/koha/opac-user.pl` | Koha 22.11, 5 loans, two of them renewable (`input[name="item"]`). Also the body the login `POST` returns. |
 | `remseck_account.html` | `GET /cgi-bin/koha/opac-account.pl` | `#finestable` present with an empty `tbody`: no fees owed. |
 | `remseck_logged_out.html` | same URL, no session | `form#auth`, none of the masthead markers. |
+| `neumarkt_logged_out.html` | `GET /cgi-bin/koha/opac-user.pl` on sb-neumarkt.lmscloud.net, no session | Koha 25.11 (`*_25.1111000.js`), recorded 2026-12-01 without credentials. `form#auth` carries `csrf_token`, `login_op=cud-login` and the renamed `login_userid`/`login_password` fields; the token is also in `meta[name="csrf-token"]`. |
 | `remseck_detail.html` | `GET /cgi-bin/koha/opac-detail.pl?biblionumber=…` | Carries `span[property="isbn"]`. |
 | `remseck_detail_ean.html` | same, different record | A tiptoi puzzle: no ISBN, and an `ean` of `4005556001385`. |
 | `stuttgart_home.html` | `GET /?service=…&sp=SOPAC` | Search mask; step 1 of the aDIS login. |
@@ -55,7 +56,7 @@ Identity, and nothing else:
   distinct handles stay distinct and the Ausleihen link still matches the page
   it fetches;
 - the counter pickup code aDIS prints beside the loan list;
-- Koha's `csrf_token`.
+- Koha's `csrf_token` (in `neumarkt_logged_out.html` replaced by `RECORDED-CSRF-TOKEN`).
 
 Titles, authors, call numbers, branches, due dates, barcodes, biblionumbers and
 cover URLs are all as recorded. They are the data under test -- inventing them
